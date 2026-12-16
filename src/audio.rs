@@ -89,22 +89,25 @@ impl Alsa {
 
             let mut last_err = String::from("no PCM device");
 
-            let mut devices: Vec<&str> = Vec::new();
+            let mut devices: Vec<String> = Vec::new();
             if let Some(device) = preferred.filter(|d| !d.is_empty()) {
+                devices.push(device.to_string());
+            }
+            if let Some(device) = crate::util::usb_audio_device() {
                 devices.push(device);
             }
             if crate::util::headphones_in() {
                 crate::util::speaker_amp_off();
-                devices.push("plug:playback_hp");
-                devices.push("playback_hp");
+                devices.push("plug:playback_hp".into());
+                devices.push("playback_hp".into());
             }
             if crate::util::hdmi_active() {
-                devices.push("plug:playback_hdmi");
-                devices.push("playback_hdmi");
+                devices.push("plug:playback_hdmi".into());
+                devices.push("playback_hdmi".into());
             }
-            devices.extend_from_slice(&DEVICES);
+            devices.extend(DEVICES.iter().map(|d| (*d).to_string()));
             for name in devices {
-                let Ok(cname) = std::ffi::CString::new(name) else {
+                let Ok(cname) = std::ffi::CString::new(name.as_str()) else {
                     continue;
                 };
                 let mut handle: *mut c_void = std::ptr::null_mut();

@@ -955,6 +955,25 @@ pub fn bt_audio_device() -> Option<String> {
     parse_bluealsa_pcm(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Direct playback device for the first USB audio card, when one is present.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn usb_audio_device() -> Option<String> {
+    let cards = std::fs::read_to_string("/proc/asound/cards").ok()?;
+    for line in cards.lines() {
+        let line = line.trim();
+        let Some((idx, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        if !idx.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if rest.contains("USB-Audio") || rest.contains("USB Audio") {
+            return Some(format!("plughw:{idx},0"));
+        }
+    }
+    None
+}
+
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
 pub fn bt_audio_device() -> Option<String> {

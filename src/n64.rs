@@ -532,8 +532,9 @@ pub fn main(args: &[String]) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         // The port is 32-bit and cannot load the arm64 ALSA plugins, so a
-        // routed output (Bluetooth, HDMI on a TV) goes through aplay.
+        // routed output (Bluetooth, USB, HDMI) goes through aplay.
         let route = util::bt_audio_device()
+            .or_else(util::usb_audio_device)
             .or_else(|| util::hdmi_active().then(|| "playback_hdmi".to_string()));
         if let Some(device) = route {
             util::log(&format!("n64: audio output {device}"));
