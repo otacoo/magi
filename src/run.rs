@@ -1802,6 +1802,8 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
         .fps_milli
         .store((fps * 1000.0).round() as u32, Ordering::Relaxed);
     ctx().reset_audio_pacer();
+    let mut panel_refresh = util::PanelRefresh::new();
+    panel_refresh.set_fps(fps);
 
     // A core that took the hardware path draws into an FBO the size of its
     // base geometry. `context_reset` is only safe after `retro_load_game`
@@ -2146,6 +2148,7 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
             fps_dt = Duration::from_secs_f64(1.0 / core_fps);
             deadline = Instant::now() + fps_dt;
             util::log(&format!("video: pacing {core_fps:.2} fps"));
+            panel_refresh.set_fps(core_fps);
         }
 
         // The lid has no input events on this kernel; its hallkey attribute
@@ -2158,6 +2161,7 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
                     save_sram(&srm_path, sram_ptr, sram_size);
                 }
                 util::sleep_now(disp.shutdown_min * 60);
+                panel_refresh.reapply();
                 pad.reset();
             } else {
                 util::log("lid closed (hallkey); lid sleep is off");
@@ -2235,6 +2239,7 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
                             save_sram(&srm_path, sram_ptr, sram_size);
                         }
                         util::sleep_now(disp.shutdown_min * 60);
+                        panel_refresh.reapply();
                         pad.reset();
                     } else {
                         util::log("lid closed; lid sleep is off");
@@ -2271,6 +2276,7 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
                                 None => {}
                             }
                             util::sleep_now(disp.shutdown_min * 60);
+                            panel_refresh.reapply();
                             // We woke mid-session (RAM intact), so the
                             // restore point is stale now.
                             let auto = auto_state_path(&save_dir, &stem);
@@ -3251,10 +3257,10 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
         // periodically lands just past a vsync and drops a whole frame (the
         // GBA/GBC stutter). A present that merely waits for the GPU is much
         // shorter; treating that as vsync lets the loop run past 60 Hz and
-        // makes threaded cores run fast. PAL rates still sleep.
+        // makes threaded cores run fast. Unmatched PAL rates still sleep.
         let now = Instant::now();
         let frame_ms = fps_dt.as_secs_f64() * 1000.0;
-        let vsync_paced = fps_dt < Duration::from_micros(17_240)
+        let vsync_paced = (fps_dt < Duration::from_micros(17_240) || panel_refresh.matched())
             && pres_ms >= frame_ms * 0.95
             && pres.as_secs_f64() * 1000.0 >= frame_ms * 0.95;
         if vsync_paced {

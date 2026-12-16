@@ -1519,6 +1519,93 @@ pub fn set_gpu_min_freq_max() -> Option<String> {
 #[allow(dead_code)]
 pub fn restore_gpu_min_freq(_previous: &str) {}
 
+/// Live panel-rate control, only for BaseOS 1.6+.
+pub struct PanelRefresh {
+    active: bool,
+    target_mhz: u32,
+}
+
+impl PanelRefresh {
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            target_mhz: 0,
+        }
+    }
+
+    /// Match the panel to a core rate when it sits in BaseOS's safe envelope.
+    pub fn set_fps(&mut self, fps: f64) {
+        if !cfg!(target_os = "linux") || !fps.is_finite() || fps <= 1.0 {
+            return;
+        }
+        let dir = "/sys/kernel/baseos_panel";
+        let read = |name: &str| {
+            std::fs::read_to_string(format!("{dir}/{name}"))
+                .ok()?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        };
+        let (Some(stock), Some(min), Some(max)) = (
+            read("stock_mhz"),
+            read("safe_min_mhz"),
+            read("safe_max_mhz"),
+        ) else {
+            return;
+        };
+        let target = (fps * 1000.0).round() as u32;
+        // Lower-than-stock rates can glitch some panels; leave them at stock.
+        if target < min || target > max || target < stock || target.abs_diff(stock) < 25 {
+            self.reset();
+            return;
+        }
+        if self.active && self.target_mhz == target {
+            return;
+        }
+        if std::fs::write(format!("{dir}/refresh_mhz"), format!("{target}\n")).is_ok() {
+            log(&format!("panel: refresh {:.3} Hz", target as f64 / 1000.0));
+            self.active = true;
+            self.target_mhz = target;
+        } else {
+            self.active = false;
+            self.target_mhz = 0;
+        }
+    }
+
+    /// Whether the panel is currently matched to the core rate.
+    pub fn matched(&self) -> bool {
+        self.active
+    }
+
+    /// Re-apply after suspend, which restores the stock panel rate.
+    pub fn reapply(&mut self) {
+        if !cfg!(target_os = "linux") || !self.active {
+            return;
+        }
+        let _ = std::fs::write(
+            "/sys/kernel/baseos_panel/refresh_mhz",
+            format!("{}\n", self.target_mhz),
+        );
+    }
+
+    fn reset(&mut self) {
+        if !self.active {
+            return;
+        }
+        if std::fs::write("/sys/kernel/baseos_panel/reset", "1\n").is_ok() {
+            log("panel: stock refresh");
+        }
+        self.active = false;
+        self.target_mhz = 0;
+    }
+}
+
+impl Drop for PanelRefresh {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
 /// The LED-during-sleep switch: 0 keeps the power LED dark while suspended
 /// (the default MAGI sets), 1 leaves it on.
 #[cfg(target_os = "linux")]
