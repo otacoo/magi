@@ -25,7 +25,7 @@ mgba|https://github.com/libretro/mgba|7a12d6d4b9acb14c0ae62c9166b6a2f3d08007f6|m
 fceumm|https://github.com/libretro/libretro-fceumm|ac0d00a7fc01166f84c7bac01d1084ebfd2b865e|make|1
 snes9x2005_plus|https://github.com/libretro/snes9x2005|a79dfe9047e7fec58808aefe48ad2bf499c7af11|make|0
 genesis_plus_gx|https://github.com/libretro/Genesis-Plus-GX|aa74d79634cd230f65cce4180e92688e53883d2f|gpgx|0
-flycast|https://github.com/libretro/flycast|4a913e063c95d1fae98afc64645831de0bcad57e|flycast|1
+flycast|https://github.com/flyinghead/flycast|5aa091fde632fb332c8d8c34e280d62dc951954c|flycast|1
 mednafen_ngp|https://github.com/libretro/beetle-ngp-libretro|a50d5ac288a81f2104ddf43195a4efdd15c72227|make|1
 pokemini|https://github.com/libretro/PokeMini|132111b76343559860532a1ccc094f93f1ed5650|make|1
 mednafen_pce|https://github.com/libretro/beetle-pce-libretro|b96c11e095b6a40a412d2da02766ae1c3f4fd539|make|1
@@ -36,12 +36,26 @@ fetch() { # repo commit dir
     git -C "$3" remote add origin "$1"
     git -C "$3" fetch -q --depth 1 origin "$2"
     git -C "$3" checkout -q FETCH_HEAD
-    # Some cores carry submodules (pcsx_rearmed needs libpicofe).
-    git -C "$3" submodule update --init --recursive --depth 1 >/dev/null 2>&1 \
-        || git -C "$3" submodule update --init --recursive >/dev/null 2>&1 || true
+    case "$1" in
+        *flycast*)
+            # Only the libretro build's submodules are needed.
+            git -C "$3" submodule update --init --recursive --depth 1 \
+                core/deps/libchdr core/deps/tinygettext core/deps/asio >/dev/null 2>&1 \
+                || git -C "$3" submodule update --init --recursive \
+                    core/deps/libchdr core/deps/tinygettext core/deps/asio >/dev/null 2>&1 || true
+            git -C "$3" tag -f v2.7 >/dev/null 2>&1 || true
+            ;;
+        *)
+            # Some cores carry submodules (pcsx_rearmed needs libpicofe).
+            git -C "$3" submodule update --init --recursive --depth 1 >/dev/null 2>&1 \
+                || git -C "$3" submodule update --init --recursive >/dev/null 2>&1 || true
+            ;;
+    esac
     # Shallow clones carry no tags; some builds (mGBA) run git describe for
     # their version string, so plant a plausible one.
-    git -C "$3" tag -f v0.11.0 >/dev/null 2>&1 || true
+    case "$1" in
+        *mgba*) git -C "$3" tag -f v0.11.0 >/dev/null 2>&1 || true ;;
+    esac
 }
 
 build_core() { # dir kind commit
@@ -83,17 +97,31 @@ build_core() { # dir kind commit
                     GIT_VERSION="\" $(printf %s "$3" | cut -c1-7)\"" ) 2>&1
             ;;
         flycast)
-            # Knulli ships this 2021 commit as flycastvl on H700: the older
-            # GLES2 renderer is much lighter than the current one. The
-            # mali-drm-gles2 target is the aarch64 GLES2 build (Cortex-A53,
-            # ARM64 dynarec); ARCH=arm64 makes the makefile use the cross
-            # gcc as the assembler for ngen_arm64.S. OpenMP and xBRZ are left
-            # out to avoid a libgomp dependency; the modem/DCNet build is not
-            # needed. Threaded rendering, CHD images and NVMEM saves are kept.
-            ( cd "$1" && make -j"$JOBS" platform=mali-drm-gles2 \
-                ARCH=arm64 HAVE_OPENMP=0 HAVE_TEXUPSCALE=0 ENABLE_MODEM=0 \
-                HAVE_CDROM=0 HAVE_CHD=1 NO_THREADS=0 NO_NVMEM=0 \
-                CC="${CROSS}gcc" CXX="${CROSS}g++" AR="${CROSS}ar" ) 2>&1
+            # Upstream Flycast 2.7 with the GLES2 renderer (MAGI provides an
+            # OpenGL ES 2 context) for the H700's Cortex-A53. Vulkan,
+            # OpenMP/xBRZ, Lua and libcdio stay out.
+            ( cd "$1" && cmake -S . -B build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_SYSTEM_NAME=Linux \
+                -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+                -DCMAKE_C_COMPILER="${CROSS}gcc" \
+                -DCMAKE_CXX_COMPILER="${CROSS}g++" \
+                -DCMAKE_C_FLAGS="-march=armv8-a -mtune=cortex-a53" \
+                -DCMAKE_CXX_FLAGS="-march=armv8-a -mtune=cortex-a53" \
+                -DCMAKE_SHARED_LINKER_FLAGS="-L/usr/lib/aarch64-linux-gnu" \
+                -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+                -DLIBRT=/usr/lib/aarch64-linux-gnu/librt.so \
+                -DLIBRETRO=ON \
+                -DUSE_GLES2=ON \
+                -DUSE_OPENGL=ON \
+                -DUSE_VULKAN=OFF \
+                -DUSE_OPENMP=OFF \
+                -DUSE_LUA=OFF \
+                -DUSE_DISCORD=OFF \
+                -DUSE_LIBCDIO=OFF \
+                -DUSE_BREAKPAD=OFF \
+                -DUSE_HOST_LIBZIP=OFF \
+              && cmake --build build --target flycast_libretro -j "$JOBS" ) 2>&1
             ;;
         *)
             ( cd "$1" && make -j"$JOBS" platform=unix \
@@ -142,6 +170,16 @@ run_core() { # name repo commit kind src
     for lic in "$dir"/COPYING* "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/license* "$dir"/LICENSES*; do
         [ -e "$lic" ] && cp -r "$lic" "$OUT/System/magi/cores/licenses/$name/" 2>/dev/null
     done
+    if [ "$name" = "flycast" ]; then
+        cp "$dir/core/deps/libchdr/LICENSE.txt" \
+            "$OUT/System/magi/cores/licenses/$name/libchdr-LICENSE.txt" 2>/dev/null || true
+        cp "$dir/core/deps/tinygettext/LICENSE.md" \
+            "$OUT/System/magi/cores/licenses/$name/tinygettext-LICENSE.md" 2>/dev/null || true
+        cp "$dir/core/deps/tinygettext/external/tinycmmc/LICENSE.md" \
+            "$OUT/System/magi/cores/licenses/$name/tinycmmc-LICENSE.md" 2>/dev/null || true
+        cp "$dir/core/deps/asio/asio/LICENSE_1_0.txt" \
+            "$OUT/System/magi/cores/licenses/$name/asio-LICENSE_1_0.txt" 2>/dev/null || true
+    fi
     if [ "$src" = "1" ]; then
         slug=${repo#https://github.com/}
         if curl -fsSL -o "$OUT/System/magi/cores/licenses/$name/source-$commit.tar.gz" \
