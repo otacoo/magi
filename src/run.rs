@@ -106,9 +106,12 @@ const ENV_SET_GEOMETRY: u32 = 37;
 const ENV_GET_INPUT_BITMASKS: u32 = 51 | 0x1_0000;
 const ENV_GET_CORE_OPTIONS_VERSION: u32 = 52;
 const ENV_GET_FASTFORWARDING: u32 = 49 | 0x1_0000;
-const ENV_GET_PREFERRED_HW_RENDER: u32 = 56;
+/// RetroArch extension the 2021 Flycast uses before waiting for its emu
+/// thread to leave on unload.
+const ENV_GET_CLEAR_ALL_THREAD_WAITS_CB: u32 = 3 | 0x80_0000;
 const ENV_SET_DISK_CONTROL_INTERFACE: u32 = 13;
 
+#[cfg(target_os = "linux")]
 const RETRO_HW_CONTEXT_OPENGLES2: u32 = 2;
 const RETRO_HW_FRAME_BUFFER_VALID: usize = usize::MAX;
 
@@ -296,13 +299,19 @@ fn default_option(core: &str, system: &str, key: &str) -> Option<&'static str> {
         // The H700's L1/R1 are digital buttons; Flycast then treats the
         // L2/R2 bits they are moved to as full-press analog triggers.
         ("flycast", "reicast_digital_triggers") => Some("enabled"),
-        // Fast H700 defaults; Flycast's own defaults favor quality.
+        // The 2021 flycastvl build has no LOW_END defaults. Pin the fast
+        // options it would otherwise leave off.
         ("flycast", "reicast_internal_resolution") => Some("640x480"),
         ("flycast", "reicast_enable_dsp") => Some("disabled"),
+        // Threaded rendering runs ahead of the presenter without this.
+        ("flycast", "reicast_synchronous_rendering") => Some("enabled"),
         ("flycast", "reicast_gdrom_fast_loading") => Some("enabled"),
         ("flycast", "reicast_alpha_sorting") => Some("per-strip (fast, least accurate)"),
-        ("flycast", "reicast_cable_type") => Some("VGA"),
-        ("flycast", "reicast_anisotropic_filtering") => Some("off"),
+        ("flycast", "reicast_cable_type") => Some("VGA (RGB)"),
+        ("flycast", "reicast_anisotropic_filtering") => Some("disabled"),
+        // The 2021 core drives the pack from a continuous Purupuru value;
+        // leave it off unless the player turns it back on in the CORE menu.
+        ("flycast", "reicast_enable_purupuru") => Some("disabled"),
         // PokeMini: 6x puts the 96x64 LCD at 576x384, close to the 640/720
         // panels, so the internal dot matrix survives the final scale.
         ("pokemini", "pokemini_video_scale") => Some("6x"),
@@ -386,19 +395,34 @@ fn chosen_index(
     }
     // Flycast renders at native size on the H700: the frontend FBO is fixed
     // at the load-time geometry, so higher values only cost frames. Ignore
-    // a stale saved choice; the row is hidden from the CORE menu.
+    // a stale saved choice; both rows are hidden from the CORE menu. The
+    // 2021 core spells native as 640x480, the current one as 1x.
     if core == "flycast" && key == "reicast_internal_resolution" {
-        if let Some(i) = values
-            .iter()
-            .position(|v| v.eq_ignore_ascii_case("640x480"))
-        {
+        for native in ["1x", "640x480"] {
+            if let Some(i) = values.iter().position(|v| v.eq_ignore_ascii_case(native)) {
+                return i;
+            }
+        }
+    }
+    if core == "flycast" && key == "reicast_render_to_texture_upscaling" {
+        if let Some(i) = values.iter().position(|v| v.eq_ignore_ascii_case("1x")) {
             return i;
         }
     }
 
-    // Fast loading is part of MAGI's speed profile; ignore a stale
+    // Fast loading is part of the VL speed profile; ignore a stale
     // "disabled" left by a previous core.
     if core == "flycast" && key == "reicast_gdrom_fast_loading" {
+        if let Some(i) = values
+            .iter()
+            .position(|v| v.eq_ignore_ascii_case("enabled"))
+        {
+            return i;
+        }
+    }
+    // The 2021 core's threaded mode runs the emulation ahead of the renderer
+    // when this is off, which looks like permanent fast-forward.
+    if core == "flycast" && key == "reicast_synchronous_rendering" {
         if let Some(i) = values
             .iter()
             .position(|v| v.eq_ignore_ascii_case("enabled"))
@@ -497,7 +521,7 @@ struct Ctx {
     left: (AtomicI16, AtomicI16),
     right: (AtomicI16, AtomicI16),
     /// The core may deliver audio from its emulation thread while threaded
-    /// rendering is on: this buffer is shared.
+    /// rendering is on (the 2021 Flycast does): this buffer is shared.
     audio: Mutex<Vec<i16>>,
     audio_rate: AtomicU32,
     fps_milli: AtomicU32,
@@ -511,8 +535,11 @@ struct Ctx {
     ser_size: unsafe extern "C" fn() -> usize,
     ser: unsafe extern "C" fn(*mut c_void, usize) -> bool,
     unser: unsafe extern "C" fn(*const c_void, usize) -> bool,
-    /// Cached once after load, before the game loop.
+    /// Cached once, before the game loop: `retro_serialize_size` is not
+    /// thread-safe in cores with threaded rendering.
     state_size: usize,
+    /// Flycast VL cannot serialize while its emulation thread is running.
+    states_blocked: bool,
     options: Vec<CoreOption>,
     opt_key: String,
     opt_dirty: bool,
@@ -694,8 +721,8 @@ impl Ctx {
     }
 
     /// RetroArch's audio driver blocks when its buffer is full, which is what
-    /// paces the emulator thread. MAGI's ALSA writer never blocks, so a
-    /// threaded core can run the emulated machine faster than real time. Block
+    /// paces the emulator thread. MAGI's ALSA writer never blocks, so the
+    /// 2021 Flycast can run the emulated machine faster than real time. Block
     /// the audio producer once it gets a few frames ahead of wall time.
     fn pace_audio(&self, frames: usize) {
         if frames == 0 {
@@ -731,17 +758,18 @@ impl Ctx {
 }
 
 static CTX: AtomicPtr<Ctx> = AtomicPtr::new(std::ptr::null_mut());
-/// Threaded cores read the frontend fast-forward state to keep their own
-/// frame limiter in step.
+/// The old Flycast's threaded path only sends audio and applies its own
+/// frame limiter when the frontend reports that it is not fast-forwarding.
 static FASTFORWARD: AtomicBool = AtomicBool::new(false);
 
 fn ctx() -> &'static mut Ctx {
     unsafe { &mut *CTX.load(Ordering::Relaxed) }
 }
 
-/// The ARM64 dynarec can clobber the low halves of d8-d15 when it runs on the
-/// caller's thread (threaded rendering off), so save the full registers around
-/// the call.
+/// The 2021 Flycast ARM64 dynarec saves only the low halves of d8-d15. When
+/// it runs on the caller's thread (threaded rendering off), a live f64 in
+/// one of those registers can come back as garbage. Save the full registers
+/// around the call.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 unsafe fn core_run(run: unsafe extern "C" fn()) {
@@ -911,12 +939,15 @@ extern "C" fn env_cb(cmd: c_uint, data: *mut c_void) -> bool {
             }
             false
         }
-        ENV_GET_PREFERRED_HW_RENDER => {
-            if !data.is_null() {
-                unsafe { *(data as *mut u32) = RETRO_HW_CONTEXT_OPENGLES2 };
-                return true;
+        ENV_GET_CLEAR_ALL_THREAD_WAITS_CB => {
+            if data.is_null() {
+                return false;
             }
-            false
+            type ClearWaitsFn = extern "C" fn(c_uint, *mut c_void) -> bool;
+            unsafe {
+                *(data as *mut Option<ClearWaitsFn>) = Some(clear_thread_waits_cb);
+            }
+            true
         }
         ENV_GET_LOG_INTERFACE => {
             if data.is_null() {
@@ -1023,13 +1054,12 @@ extern "C" fn env_cb(cmd: c_uint, data: *mut c_void) -> bool {
                             o.key.as_str(),
                             "reicast_threaded_rendering"
                                 | "reicast_internal_resolution"
-                                | "reicast_enable_dsp"
+                                | "reicast_render_to_texture_upscaling"
                                 | "reicast_alpha_sorting"
                                 | "reicast_frame_skipping"
                                 | "reicast_gdrom_fast_loading"
-                                | "reicast_enable_rttb"
-                                | "reicast_cable_type"
-                                | "reicast_anisotropic_filtering"
+                                | "reicast_synchronous_rendering"
+                                | "reicast_enable_purupuru"
                         )
                     })
                     .map(|o| format!("{}={}", o.key, o.values[o.chosen]))
@@ -1182,6 +1212,11 @@ extern "C" fn audio_batch_cb(data: *const i16, frames: usize) -> usize {
         }
     }
     frames
+}
+
+extern "C" fn clear_thread_waits_cb(_cmd: c_uint, _data: *mut c_void) -> bool {
+    // MAGI has no frontend-side thread waits; the core's own cancel is enough.
+    true
 }
 
 /// A d-pad pair as a full-scale analog axis: negative is the first bit,
@@ -1596,6 +1631,7 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
         ser: serialize,
         unser: unserialize,
         state_size: 0,
+        states_blocked: false,
         options: Vec::new(),
         opt_key: core_name.to_string(),
         opt_dirty: false,
@@ -1911,6 +1947,12 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
     let mut auto_pending = true;
     let mut auto_hold: Option<(std::path::PathBuf, Instant)> = None;
     let mut a_down = false;
+    let threaded =
+        core_option_value(ctx(), "reicast_threaded_rendering").as_deref() != Some("disabled");
+    ctx().states_blocked = flycast_states_blocked(core_name, threaded);
+    if ctx().states_blocked {
+        util::log("states: off while Flycast threaded rendering is on");
+    }
     let ser_size = unsafe { (ctx().ser_size)() };
     ctx().state_size = ser_size;
     let mut rewind_ok = rewind_allowed(system_id, ser_size);
@@ -2299,6 +2341,10 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
                 && (e.code == ev::BTN_Z || e.code == ev::BTN_WEST)
             {
                 let slot = menu.slot;
+                if ctx().states_blocked {
+                    hud = Some(("STATES NEED THREADED OFF".into(), Instant::now()));
+                    continue;
+                }
                 let msg = if e.code == ev::BTN_Z {
                     let saved = save_state_to(&state_paths[slot]);
                     if saved == Some(true) {
@@ -2448,18 +2494,22 @@ fn play(system_id: &str, core_name: &str, rom: &str) -> Result<()> {
                     if sram_size > 0 && !sram_ptr.is_null() {
                         save_sram(&srm_path, sram_ptr, sram_size);
                     }
-                    match save_state_to(&state_paths[menu.slot]) {
-                        Some(true) => util::log("state saved (menu hold)"),
-                        Some(false) if util::card_read_only() => {
-                            util::log("state save failed (menu hold): card read-only")
+                    if ctx().states_blocked {
+                        util::log("state save skipped (menu hold): threaded Flycast");
+                    } else {
+                        match save_state_to(&state_paths[menu.slot]) {
+                            Some(true) => util::log("state saved (menu hold)"),
+                            Some(false) if util::card_read_only() => {
+                                util::log("state save failed (menu hold): card read-only")
+                            }
+                            Some(false) => util::log("state save failed (menu hold)"),
+                            None => util::log("state save not supported by core (menu hold)"),
                         }
-                        Some(false) => util::log("state save failed (menu hold)"),
-                        None => util::log("state save not supported by core (menu hold)"),
-                    }
-                    match save_state_to(&auto_state_path(&save_dir, &stem)) {
-                        Some(true) => util::log("auto state saved"),
-                        Some(false) => util::log("auto state save failed"),
-                        None => util::log("auto state not supported by core"),
+                        match save_state_to(&auto_state_path(&save_dir, &stem)) {
+                            Some(true) => util::log("auto state saved"),
+                            Some(false) => util::log("auto state save failed"),
+                            None => util::log("auto state not supported by core"),
+                        }
                     }
                     break;
                 }
@@ -3467,20 +3517,23 @@ fn pokemini_option_kept(desc: &str) -> bool {
     .any(|k| d.contains(k))
 }
 
-/// Flycast's curated options. VMU, light gun, NAOMI, orientation and
-/// expansion rows stay hidden. The two analog deadzones are added after a
-/// stick is detected, since the option list is registered first.
+/// Flycast's curated options. VMU, light gun, NAOMI, HDR, orientation and
+/// texture-upscaling rows stay hidden. The two analog deadzones are added
+/// after a stick is detected, since the option list is registered first.
 fn flycast_option_kept(desc: &str) -> bool {
     let d = desc.to_ascii_lowercase();
     [
         "region",
         "language",
+        "use real bios",
         "hle bios",
         "threaded rendering",
+        "force windows ce mode",
         "cable type",
         "alpha sorting",
         "frame skipping",
         "digital triggers",
+        "purupuru",
     ]
     .iter()
     .any(|k| d.contains(k))
@@ -3503,6 +3556,13 @@ fn reveal_analog_options() {
     if shown {
         util::log("core options: analog stick rows shown");
     }
+}
+
+/// Flycast VL's serializer is only safe when its emulation thread is not
+/// running. With threaded rendering on, MAGI refuses states instead of
+/// crashing the core.
+fn flycast_states_blocked(core: &str, threaded: bool) -> bool {
+    core == "flycast" && threaded
 }
 
 /// True when this press completes a double tap (and then starts fresh).
@@ -3783,8 +3843,7 @@ fn state_thumb_path(path: &Path) -> std::path::PathBuf {
 }
 
 /// The core version that wrote a state. Cores serialize differently: loading
-/// another core's state can crash the core, and Flycast states in particular
-/// are tied to the exact core build.
+/// another core's state can crash the core, and does with the 2021 Flycast.
 fn state_meta_path(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".core");
@@ -3891,6 +3950,9 @@ fn unpack_state(bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
 
 /// Serialize into a file; `None` means the core cannot save at all.
 fn save_state_to(path: &Path) -> Option<bool> {
+    if ctx().states_blocked {
+        return None;
+    }
     let size = ctx().state_size;
     if size == 0 {
         return None;
@@ -3944,8 +4006,8 @@ enum StateTag {
 
 /// Decide whether a state's `.core` sidecar allows a load. States written
 /// before the sidecar existed have no tag; a tagged state can also come from
-/// an older build. Try either once, unless the core is Flycast, whose states
-/// must match the exact core build.
+/// an older build. Try either once, unless the core is Flycast, whose old
+/// serializer is the known crasher.
 fn state_tag(tagged: Option<&str>, version: &str, core: &str) -> StateTag {
     if tagged == Some(version) {
         StateTag::Current
@@ -3957,6 +4019,9 @@ fn state_tag(tagged: Option<&str>, version: &str, core: &str) -> StateTag {
 }
 
 fn load_state_from(path: &Path) -> std::io::Result<bool> {
+    if ctx().states_blocked {
+        return Ok(false);
+    }
     let meta = state_meta_path(path);
     let tagged = std::fs::read_to_string(&meta)
         .ok()
@@ -4690,7 +4755,10 @@ fn rgb1555(v: u32) -> u32 {
 
 #[cfg(test)]
 mod option_tests {
-    use super::{chosen_index, default_option, ensure_gba_bios, parse_option, pce_bios_default_in};
+    use super::{
+        chosen_index, default_option, ensure_gba_bios, flycast_states_blocked, parse_option,
+        pce_bios_default_in,
+    };
 
     #[test]
     fn parses_legacy_value_strings() {
@@ -5016,23 +5084,34 @@ mod option_tests {
     }
 
     #[test]
+    fn flycast_states_need_threading_off() {
+        assert!(flycast_states_blocked("flycast", true));
+        assert!(!flycast_states_blocked("flycast", false));
+        assert!(!flycast_states_blocked("pcsx_rearmed", true));
+    }
+
+    #[test]
     fn flycast_ships_a_curated_option_set() {
         for label in [
             "Region",
             "Language",
-            "HLE BIOS (Restart Required)",
+            "Use Real BIOS",
+            "HLE BIOS",
             "Threaded Rendering",
+            "Force Windows CE Mode",
             "Cable Type",
             "Alpha Sorting",
             "Frame Skipping",
             "Digital Triggers",
+            "Purupuru Pack/Vibration Pack",
         ] {
             assert!(super::flycast_option_kept(label), "{label}");
         }
         for label in [
             "Screen Orientation",
             "Internal Resolution",
-            "GD-ROM Fast Loading (inaccurate)",
+            "GD-ROM Fast Loading",
+            "GDROM Fast Loading (inaccurate)",
             "Per-Game VMUs",
             "VMU Screen 1 Display",
             "Analog Stick Deadzone",
@@ -5040,8 +5119,6 @@ mod option_tests {
             "Gun Crosshair 1 Display",
             "Anisotropic Filtering",
             "Texture Upscaling (xBRZ)",
-            "Device in Expansion Slot A1",
-            "Auto Skip Frame",
         ] {
             assert!(!super::flycast_option_kept(label), "{label}");
         }
@@ -5054,6 +5131,10 @@ mod option_tests {
             Some("disabled")
         );
         assert_eq!(
+            default_option("flycast", "dc", "reicast_synchronous_rendering"),
+            Some("enabled")
+        );
+        assert_eq!(
             default_option("flycast", "dc", "reicast_gdrom_fast_loading"),
             Some("enabled")
         );
@@ -5062,22 +5143,18 @@ mod option_tests {
             Some("per-strip (fast, least accurate)")
         );
         assert_eq!(
-            default_option("flycast", "dc", "reicast_cable_type"),
-            Some("VGA")
-        );
-        assert_eq!(
-            default_option("flycast", "dc", "reicast_anisotropic_filtering"),
-            Some("off")
+            default_option("flycast", "dc", "reicast_enable_purupuru"),
+            Some("disabled")
         );
     }
 
     #[test]
     fn flycast_stays_at_native_resolution() {
-        let values: Vec<String> = ["320x240", "640x480", "800x600"]
+        let values: Vec<String> = ["1x", "2x", "4x", "8x"]
             .iter()
             .map(|v| (*v).to_string())
             .collect();
-        let saved = "800x600".to_string();
+        let saved = "8x".to_string();
         assert_eq!(
             super::chosen_index(
                 "flycast",
@@ -5087,7 +5164,18 @@ mod option_tests {
                 Some(&saved),
                 false
             ),
-            1
+            0
+        );
+        assert_eq!(
+            super::chosen_index(
+                "flycast",
+                "dc",
+                "reicast_render_to_texture_upscaling",
+                &values,
+                Some(&saved),
+                false
+            ),
+            0
         );
 
         let fast = ["enabled", "disabled"].map(str::to_string);
@@ -5101,6 +5189,35 @@ mod option_tests {
                 false
             ),
             0
+        );
+
+        let old: Vec<String> = ["320x240", "640x480", "800x600"]
+            .iter()
+            .map(|v| (*v).to_string())
+            .collect();
+        let old_saved = "800x600".to_string();
+        assert_eq!(
+            super::chosen_index(
+                "flycast",
+                "dc",
+                "reicast_internal_resolution",
+                &old,
+                Some(&old_saved),
+                false
+            ),
+            1
+        );
+        let sync = ["disabled", "enabled"].map(str::to_string);
+        assert_eq!(
+            super::chosen_index(
+                "flycast",
+                "dc",
+                "reicast_synchronous_rendering",
+                &sync,
+                Some(&"disabled".to_string()),
+                false
+            ),
+            1
         );
     }
 }

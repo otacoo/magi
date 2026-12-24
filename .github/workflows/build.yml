@@ -36,7 +36,7 @@ jobs:
     container: debian:bullseye
     # Bump CORE_CACHE_VERSION when the core toolchain or package list changes.
     env:
-      CORE_CACHE_VERSION: 2
+      CORE_CACHE_VERSION: 1
     steps:
       - uses: actions/checkout@v5
 
@@ -62,15 +62,6 @@ jobs:
             zlib1g-dev:arm64 libgles2-mesa-dev:arm64 \
             curl ca-certificates \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu
-
-      - name: CMake for Flycast
-        if: steps.cores-cache.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL -o /tmp/cmake.tar.gz \
-            https://github.com/Kitware/CMake/releases/download/v3.25.2/cmake-3.25.2-linux-x86_64.tar.gz
-          tar -xzf /tmp/cmake.tar.gz -C /opt
-          ln -sf /opt/cmake-3.25.2-linux-x86_64/bin/cmake /usr/local/bin/cmake
-          cmake --version
 
       - name: Build pinned core set
         if: steps.cores-cache.outputs.cache-hit != 'true'
