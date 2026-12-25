@@ -345,7 +345,7 @@ fn row_description(row: &str) -> &'static str {
         "HDMI AUTO" => "Enable HDMI out when cable is connected.",
         "CLOCK" => "Set the date and time.",
         "NETWORK" => "Wi-Fi, Bluetooth, SSH and NTP.",
-        "CHECK FOR UPDATES" => "Check for a new MAGI payload.",
+        "CHECK FOR UPDATES" => "Check for new MAGI and BaseOS updates.",
         "ABOUT" => "Version and build information.",
         "SHELF" => "Game list and artwork options.",
         "THEME" => "Colours, text and background options.",

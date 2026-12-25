@@ -358,8 +358,11 @@ pub fn run() -> Result<()> {
         &mut cv,
         &mut fonts,
         crate::update::Phase::Downloading,
-        "1.2.0",
-        "4.2 / 9.8 MB",
+        "1.4.0",
+        "1.5.0",
+        "1.6.0",
+        "1.7.2",
+        "BASEOS 1.7.2  4.2 / 64.8 MB",
         0.43,
         0.8,
     );

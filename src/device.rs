@@ -97,6 +97,15 @@ impl Device {
     pub fn short_name(&self) -> &'static str {
         self.name.strip_prefix("ANBERNIC ").unwrap_or(self.name)
     }
+
+    /// BaseOS release asset target for this model.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn baseos_target(&self) -> &'static str {
+        match self.id {
+            "rg35xx2024" => "rg35xxplus",
+            id => id,
+        }
+    }
 }
 
 pub fn default_device() -> &'static Device {

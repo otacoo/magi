@@ -6,14 +6,36 @@ use crate::theme::{self, pal};
 use crate::update::{Phase, Update};
 
 pub fn draw(cv: &mut Canvas, fonts: &mut Fonts, u: &Update, t: f32) {
-    draw_state(cv, fonts, u.phase, &u.latest, &u.detail, u.progress, t);
+    draw_state(
+        cv,
+        fonts,
+        u.phase,
+        env!("CARGO_PKG_VERSION"),
+        &u.latest,
+        &u.baseos_current,
+        &u.baseos_latest,
+        &u.detail,
+        u.progress,
+        t,
+    );
+}
+
+fn or_dash(s: &str) -> &str {
+    if s.is_empty() {
+        "--"
+    } else {
+        s
+    }
 }
 
 pub fn draw_state(
     cv: &mut Canvas,
     fonts: &mut Fonts,
     phase: Phase,
+    magi_current: &str,
     latest: &str,
+    baseos_current: &str,
+    baseos_latest: &str,
     detail: &str,
     progress: f32,
     t: f32,
@@ -87,16 +109,36 @@ pub fn draw_state(
     let detail = fonts.elide(detail, 10.0, bw - 12);
     fonts.draw_center(cv, w / 2, by + 40, &detail, 10.0, pal().text);
 
-    let current = format!("CURRENT  {}", env!("CARGO_PKG_VERSION"));
-    let latest = if latest.is_empty() {
-        "LATEST   --".to_string()
-    } else {
-        format!("LATEST   {latest}")
-    };
-    let row_y = by + 76;
-    fonts.draw(cv, bx, row_y, &current, 9.0, pal().text_faint);
-    let lw = fonts.text_width(&latest, 9.0);
-    fonts.draw(cv, bx + bw - lw, row_y, &latest, 9.0, pal().text_faint);
+    let row_y = by + 66;
+    fonts.draw(cv, bx, row_y, "CURRENT", 8.0, pal().text_faint);
+    let lw = fonts.text_width("LATEST", 8.0);
+    fonts.draw(cv, bx + bw - lw, row_y, "LATEST", 8.0, pal().text_faint);
+
+    let magi_left = format!("MAGI    {magi_current}");
+    let magi_right = or_dash(latest);
+    let rw = fonts.text_width(magi_right, 9.0);
+    fonts.draw(cv, bx, row_y + 16, &magi_left, 9.0, pal().text_faint);
+    fonts.draw(
+        cv,
+        bx + bw - rw,
+        row_y + 16,
+        magi_right,
+        9.0,
+        pal().text_faint,
+    );
+
+    let baseos_left = format!("BASEOS  {}", or_dash(baseos_current));
+    let baseos_right = or_dash(baseos_latest);
+    let rw = fonts.text_width(baseos_right, 9.0);
+    fonts.draw(cv, bx, row_y + 32, &baseos_left, 9.0, pal().text_faint);
+    fonts.draw(
+        cv,
+        bx + bw - rw,
+        row_y + 32,
+        baseos_right,
+        9.0,
+        pal().text_faint,
+    );
 
     let hint = if phase.active() {
         "PLEASE WAIT   DO NOT POWER OFF"
